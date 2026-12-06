@@ -1,14 +1,18 @@
-# 冥舟 · MingBoat Sketchbook (v0.1 alpha)
+# 冥舟 · MingBoat Sketchbook (0.1beta)
 
-一个简约彩铅手绘风（Graphite & Colored-Pencil Sketchbook）的纯静态个人主页，无需构建工具，可直接托管于 GitHub Pages、Cloudflare Pages、Vercel 或本地浏览器离线使用。
-
-## 当前版本
-- **Release**: `0.1 alpha` (`v0.1-alpha`)
+一个简约彩铅手绘风（Graphite & Colored-Pencil Sketchbook）的全栈个人主页，基于 **Cloudflare Workers + D1 数据库 + Google Apps Script Gmail 发信** 构建，支持私密仓库部署与自定义域名托管。
 
 ## 主要功能
-- **个人简介（Profile & Journey）**：支持自定义头像（默认手绘帆船线稿）、双语介绍、关注标签、社交链接与个人经历时间线。
-- **学习笔记（Study Notes）**：支持分类上传与管理 Markdown（`.md`）及 PDF（`.pdf`）文档，支持自定义分类、MathJax 3 LaTeX 公式排版，内置带可折叠目录侧栏的统一全屏阅读器。
-- **随想记录（Thoughts）**：手账信息流形式，支持 Markdown + LaTeX 公式、手绘心情图标、多图附件、标签筛选与置顶。
-- **生活分享（Life Sharing）**：胶带拍立得拼贴画板，支持上传生活照或搭配内置铅绘插画，点击支持灯箱预览。
-- **多主题与双语**：支持中文 / English 实时切换，白天纸本（4 套彩铅色系）与夜晚画板（4 套夜景色系）自由切换。
-- **本地持久化与迁移**：基于浏览器 IndexedDB 离线存储，支持一键导出 / 导入完整 `.json` 备份。
+- **多角色账号体系与审批机制**：
+  - 访客进入主页可选择 **登录 / 注册 / 无登录仅浏览**。
+  - 注册需填写用户名、邮箱、密码与身份信息（真实姓名），隐私信息仅管理员在后台可见。
+  - 管理员 `MingBoat` 在「管理后台 → 注册审批」同意后账号自动激活，并通过 `mingzhou596903906@gmail.com` 自动向对方发送注册成功通知邮件。
+- **权限严格隔离**：
+  - 仅管理员可上传/编辑/删除学习笔记、修改个人简介与经历、发布随想记录与生活分享、执行数据备份与恢复。
+  - 无登录访客仅可在线浏览笔记（PDF 采用 PDF.js 画布渲染屏蔽下载按钮），已审批登录用户可在线阅读并下载 `.md` / `.pdf`。
+- **学习笔记勘误（Errata）**：学习笔记栏目最底部提供「帮助勘误笔记内容」表单，所有访客与登录用户均可选择对应笔记并提交勘误，管理员可在后台追踪与标记已修正。
+- **评论互动**：随想记录与生活分享均支持评论功能，仅对登录用户开放发表（访客可浏览已有评论并点击引导登录）。
+- **彩铅手绘视觉与双语**：支持中文 / English 实时切换，白天纸本（4 套彩铅色系）与夜晚画板（4 套夜景色系）自由切换，支持 MathJax 3 公式与 Markdown 排版。
+
+## 快速开始与部署
+详见 [`DEPLOY_CLOUDFLARE.md`](DEPLOY_CLOUDFLARE.md)（包含本地 `wrangler dev` 调试、Cloudflare D1 云端部署、私密 GitHub 仓库托管与 Gmail Apps Script 自动发信配置）。

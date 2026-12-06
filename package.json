@@ -1,0 +1,15 @@
+{
+  "name": "mingboat-sketchbook",
+  "version": "0.1.0-beta.1",
+  "private": true,
+  "description": "MingBoat Personal Sketchbook — Cloudflare Workers + D1 Full-Stack Web App",
+  "scripts": {
+    "dev": "wrangler dev --local --ip 127.0.0.1 --port 8787",
+    "db:migrate:local": "wrangler d1 migrations apply mingboat-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply mingboat-db --remote",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

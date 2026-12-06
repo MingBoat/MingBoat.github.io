@@ -1,0 +1,10 @@
+# Copy this file to .dev.vars for local development (never commit .dev.vars!).
+# On Cloudflare production, set these using `npx wrangler secret put <KEY>`.
+
+ADMIN_USERNAME=MingBoat
+ADMIN_PASSWORD=CHANGE_ME_STRONG_PASSWORD
+ADMIN_EMAIL=mingzhou596903906@gmail.com
+JWT_SECRET=CHANGE_ME_64_CHAR_RANDOM_HEX
+GAS_MAIL_WEBHOOK_URL=
+GAS_MAIL_SECRET=CHANGE_ME_SHARED_SECRET_WITH_GAS
+SITE_URL=http://127.0.0.1:8787

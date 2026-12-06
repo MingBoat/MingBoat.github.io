@@ -1,24 +1,32 @@
 /* ==========================================================================
-   MingBoat — Main Application Controller
+   MingBoat — Main Application Controller (v0.2 Cloud Multi-User Edition)
    ========================================================================== */
 
 (function (global) {
     'use strict';
 
-    const DB = global.MB_DB;
+    const API = global.MB_API;
     const MD = global.MB_Markdown;
     const SK = global.MB_SKETCHES;
     const esc = MD.escapeHtml;
 
+    const PDFJS_WORKER_SRC = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+
     const state = {
         page: 'profile',
+        user: null,
+        adminSummary: null,
         profile: null,
         notes: [],
         thoughts: [],
         life: [],
+        comments: [],
+        openThoughtComments: new Set(),
+
         notesFilter: { category: 'all', format: 'all', query: '' },
         thoughtsFilter: { tag: 'all', query: '' },
         lifeFilter: { category: 'all' },
+
         composerMood: 'tea',
         composerImages: [],
         editingThoughtId: null,
@@ -27,10 +35,29 @@
         pendingNoteFile: null,
         editingLifeId: null,
         pendingLifePhoto: '',
-        activePdfBlobUrl: null,
+
         activeReaderNote: null,
         readerFilter: { category: 'all', query: '' },
-        readerSidebarOpen: window.innerWidth > 860
+        readerSidebarOpen: window.innerWidth > 860,
+
+        // PDF.js state
+        pdfDoc: null,
+        pdfZoom: 1.15,
+        pdfCurrentPage: 1,
+        pdfTotalPages: 1,
+        pdfRenderSeq: 0,
+
+        // Lightbox state
+        activeLightboxLifeId: null,
+
+        // Admin console state
+        adminTab: 'users',
+        adminUserFilter: 'pending',
+        adminErrataFilter: 'open',
+        adminUsers: [],
+        adminErrata: [],
+        adminMailLogs: [],
+        adminMailConfigured: false
     };
 
     const BUILTIN_CATS = ['math', 'physics', 'cs', 'other'];
@@ -51,6 +78,58 @@
     };
 
     // ======================================================================
+    // Role & Auth Helpers
+    // ======================================================================
+    function isLoggedIn() {
+        return Boolean(state.user);
+    }
+
+    function isAdmin() {
+        return Boolean(state.user && state.user.role === 'admin');
+    }
+
+    function updateRoleVisibility() {
+        const admin = isAdmin();
+        const logged = isLoggedIn();
+
+        document.querySelectorAll('.admin-only').forEach(el => {
+            el.style.display = admin ? '' : 'none';
+        });
+
+        const authBtn = document.getElementById('auth-status-btn');
+        const authText = document.getElementById('auth-status-text');
+        const logoutBtn = document.getElementById('logout-btn');
+
+        if (authBtn && authText) {
+            authBtn.classList.toggle('is-admin', admin);
+            authBtn.classList.toggle('is-user', logged && !admin);
+            if (admin) {
+                authText.textContent = `${state.user.username} · ${global.t('authAdminBadge')}`;
+            } else if (logged) {
+                authText.textContent = `@${state.user.username}`;
+            } else {
+                authText.textContent = global.t('authGuestPill');
+            }
+        }
+        if (logoutBtn) {
+            logoutBtn.style.display = logged ? 'inline-flex' : 'none';
+        }
+
+        const badge = document.getElementById('nav-admin-badge');
+        if (badge && admin && state.adminSummary) {
+            const total = Number(state.adminSummary.pendingUsers || 0) + Number(state.adminSummary.openErrata || 0);
+            badge.textContent = String(total);
+            badge.style.display = total > 0 ? 'inline-flex' : 'none';
+        } else if (badge) {
+            badge.style.display = 'none';
+        }
+
+        if (!admin && state.page === 'admin') {
+            navigateTo('profile');
+        }
+    }
+
+    // ======================================================================
     // Utilities
     // ======================================================================
     function showToast(msg) {
@@ -58,7 +137,7 @@
         el.textContent = msg;
         el.classList.add('show');
         clearTimeout(showToast._timer);
-        showToast._timer = setTimeout(() => el.classList.remove('show'), 2200);
+        showToast._timer = setTimeout(() => el.classList.remove('show'), 2800);
     }
 
     function formatSize(bytes) {
@@ -221,10 +300,17 @@
             themeBtn.title = global.t('themeTitle');
         }
 
+        updateRoleVisibility();
         renderPalettePopover();
         renderAll();
         if (document.getElementById('note-reader').classList.contains('active')) {
             renderReaderSidebar();
+        }
+        if (state.page === 'admin' && isAdmin()) {
+            renderAdminConsole();
+        }
+        if (state.activeLightboxLifeId && document.getElementById('lightbox-modal').classList.contains('active')) {
+            renderLightboxComments(state.activeLightboxLifeId);
         }
     }
 
@@ -232,7 +318,9 @@
     // Routing
     // ======================================================================
     function navigateTo(page, updateHash = true) {
-        const valid = ['profile', 'notes', 'thoughts', 'life'];
+        const valid = isAdmin()
+            ? ['profile', 'notes', 'thoughts', 'life', 'admin']
+            : ['profile', 'notes', 'thoughts', 'life'];
         const target = valid.includes(page) ? page : 'profile';
         state.page = target;
 
@@ -246,6 +334,10 @@
 
         if (updateHash && global.location.hash !== '#' + target) {
             history.replaceState(null, '', '#' + target);
+        }
+
+        if (target === 'admin' && isAdmin()) {
+            loadAdminData();
         }
 
         window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -265,10 +357,120 @@
     function closeModal(id) {
         const el = document.getElementById(id);
         if (!el) return;
+        if (id === 'auth-modal' && !isLoggedIn()) {
+            sessionStorage.setItem('mb_guest_entered', '1');
+        }
+        if (id === 'lightbox-modal') {
+            state.activeLightboxLifeId = null;
+        }
         el.classList.remove('active');
         if (!document.querySelector('.modal-backdrop.active, .reader-overlay.active')) {
             document.body.style.overflow = '';
         }
+    }
+
+    // ======================================================================
+    // Auth & Entry Gate Modal
+    // ======================================================================
+    function setAuthTab(tab) {
+        const valid = ['login', 'register', 'guest'].includes(tab) ? tab : 'login';
+        document.querySelectorAll('#auth-tabs .auth-tab').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.authTab === valid);
+        });
+        document.querySelectorAll('#auth-modal .auth-pane').forEach(pane => {
+            pane.classList.toggle('active', pane.dataset.authPane === valid);
+        });
+    }
+
+    function setAuthAlert(msg = '', type = '') {
+        const box = document.getElementById('auth-alert');
+        if (!box) return;
+        if (!msg) {
+            box.style.display = 'none';
+            box.textContent = '';
+            box.className = 'auth-alert';
+            return;
+        }
+        box.style.display = 'block';
+        box.textContent = msg;
+        box.className = 'auth-alert' + (type ? ' ' + type : '');
+    }
+
+    function openAuthModal(tab = 'login', alertMsg = '', alertType = '') {
+        setAuthTab(tab);
+        setAuthAlert(alertMsg, alertType);
+        openModal('auth-modal');
+    }
+
+    async function handleLoginSubmit(e) {
+        e.preventDefault();
+        setAuthAlert('');
+        const identifier = document.getElementById('login-identifier').value.trim();
+        const password = document.getElementById('login-password').value;
+        const btn = document.getElementById('login-submit-btn');
+        btn.disabled = true;
+        try {
+            const res = await API.login({ identifier, password });
+            state.user = res.user;
+            state.adminSummary = res.adminSummary || null;
+            document.getElementById('login-password').value = '';
+            closeModal('auth-modal');
+            await reloadData();
+            updateRoleVisibility();
+            if (document.getElementById('note-reader').classList.contains('active') && state.activeReaderNote) {
+                openNoteById(state.activeReaderNote.id);
+            }
+            if (state.activeLightboxLifeId) {
+                renderLightboxComments(state.activeLightboxLifeId);
+            }
+            showToast(`${global.t('authLoginSuccess')} · ${state.user.username}`);
+        } catch (err) {
+            setAuthAlert(err.message || 'Login failed', 'error');
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    async function handleRegisterSubmit(e) {
+        e.preventDefault();
+        setAuthAlert('');
+        const username = document.getElementById('reg-username').value.trim();
+        const email = document.getElementById('reg-email').value.trim();
+        const realName = document.getElementById('reg-realname').value.trim();
+        const password = document.getElementById('reg-password').value;
+        const confirmPwd = document.getElementById('reg-password-confirm').value;
+
+        if (password !== confirmPwd) {
+            setAuthAlert(global.t('authPasswordMismatch'), 'error');
+            return;
+        }
+
+        const btn = document.getElementById('register-submit-btn');
+        btn.disabled = true;
+        try {
+            await API.register({ username, email, password, realName });
+            document.getElementById('register-form').reset();
+            setAuthAlert(global.t('authRegisterPendingMsg'), 'success');
+        } catch (err) {
+            setAuthAlert(err.message || 'Registration failed', 'error');
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    async function handleLogout() {
+        try {
+            await API.logout();
+        } catch (_) {}
+        state.user = null;
+        state.adminSummary = null;
+        sessionStorage.setItem('mb_guest_entered', '1');
+        await reloadData();
+        updateRoleVisibility();
+        if (document.getElementById('note-reader').classList.contains('active') && state.activeReaderNote) {
+            openNoteById(state.activeReaderNote.id);
+        }
+        showToast(global.t('authLogoutSuccess'));
     }
 
     // ======================================================================
@@ -329,6 +531,7 @@
         }
 
         // Experience timeline
+        const admin = isAdmin();
         const exps = Array.isArray(p.experiences) ? p.experiences : [];
         const timelineEl = document.getElementById('experience-timeline');
         if (!exps.length) {
@@ -340,10 +543,12 @@
                     <div class="sketch-card timeline-card">
                         <div class="timeline-top">
                             <span class="timeline-period">${esc(exp.period)}</span>
-                            <div class="timeline-actions">
-                                <button class="btn-icon" onclick="MBApp.openExpModal('${esc(exp.id)}')" title="${esc(global.t('editBtn'))}">${SK.ICONS.edit}</button>
-                                <button class="btn-icon" onclick="MBApp.deleteExperience('${esc(exp.id)}')" title="${esc(global.t('deleteBtn'))}">${SK.ICONS.trash}</button>
-                            </div>
+                            ${admin ? `
+                                <div class="timeline-actions">
+                                    <button class="btn-icon" onclick="MBApp.openExpModal('${esc(exp.id)}')" title="${esc(global.t('editBtn'))}">${SK.ICONS.edit}</button>
+                                    <button class="btn-icon" onclick="MBApp.deleteExperience('${esc(exp.id)}')" title="${esc(global.t('deleteBtn'))}">${SK.ICONS.trash}</button>
+                                </div>
+                            ` : ''}
                         </div>
                         <h4 class="timeline-role">${esc(global.pickLang(exp.role))}</h4>
                         ${global.pickLang(exp.org) ? `<div class="timeline-org">${esc(global.pickLang(exp.org))}</div>` : ''}
@@ -385,6 +590,7 @@
     }
 
     function openProfileModal() {
+        if (!isAdmin()) return;
         const p = state.profile;
         const lang = global.getLang();
         state._draftAvatar = p.avatarDataUrl || '';
@@ -431,6 +637,7 @@
 
     async function saveProfileForm(e) {
         e.preventDefault();
+        if (!isAdmin()) return;
         const lang = global.getLang();
         const p = JSON.parse(JSON.stringify(state.profile));
 
@@ -465,14 +672,19 @@
         });
         p.socials = socials;
 
-        await DB.saveProfile(p);
-        state.profile = p;
-        closeModal('profile-modal');
-        renderProfile();
-        showToast(global.t('toastSaved'));
+        try {
+            const res = await API.saveProfile(p);
+            state.profile = res.profile || p;
+            closeModal('profile-modal');
+            renderProfile();
+            showToast(global.t('toastSaved'));
+        } catch (err) {
+            showToast(err.message);
+        }
     }
 
     function openExpModal(expId = null) {
+        if (!isAdmin()) return;
         state.editingExpId = expId;
         const exps = (state.profile && state.profile.experiences) || [];
         const existing = expId ? exps.find(x => x.id === expId) : null;
@@ -487,6 +699,7 @@
 
     async function saveExpForm(e) {
         e.preventDefault();
+        if (!isAdmin()) return;
         const period = document.getElementById('exp-period').value.trim();
         const role = document.getElementById('exp-role').value.trim();
         const org = document.getElementById('exp-org').value.trim();
@@ -516,25 +729,34 @@
             });
         }
 
-        await DB.saveProfile(p);
-        state.profile = p;
-        closeModal('exp-modal');
-        renderProfile();
-        showToast(global.t('toastSaved'));
+        try {
+            const res = await API.saveProfile(p);
+            state.profile = res.profile || p;
+            closeModal('exp-modal');
+            renderProfile();
+            showToast(global.t('toastSaved'));
+        } catch (err) {
+            showToast(err.message);
+        }
     }
 
     async function deleteExperience(expId) {
+        if (!isAdmin()) return;
         if (!confirm(global.t('confirmDeleteExp'))) return;
         const p = JSON.parse(JSON.stringify(state.profile));
         p.experiences = (p.experiences || []).filter(x => x.id !== expId);
-        await DB.saveProfile(p);
-        state.profile = p;
-        renderProfile();
-        showToast(global.t('toastDeleted'));
+        try {
+            const res = await API.saveProfile(p);
+            state.profile = res.profile || p;
+            renderProfile();
+            showToast(global.t('toastDeleted'));
+        } catch (err) {
+            showToast(err.message);
+        }
     }
 
     // ======================================================================
-    // Section 2: Study Notes (MD & PDF)
+    // Section 2: Study Notes (MD & PDF) + Errata
     // ======================================================================
     function getAllCategories() {
         const extra = new Set();
@@ -544,6 +766,72 @@
             }
         });
         return [...BUILTIN_CATS, ...Array.from(extra)];
+    }
+
+    function renderErrataFormOptions(preselectNoteId = null) {
+        const sel = document.getElementById('errata-note-select');
+        if (!sel) return;
+        const currentVal = preselectNoteId || sel.value;
+        const sorted = [...state.notes].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+        if (!sorted.length) {
+            sel.innerHTML = `<option value="">${esc(global.t('errataNoNotes'))}</option>`;
+        } else {
+            sel.innerHTML = sorted.map(n =>
+                `<option value="${esc(n.id)}">[${esc(categoryLabel(n.category))} · ${n.type.toUpperCase()}] ${esc(n.title)}</option>`
+            ).join('');
+            if (currentVal && sorted.some(n => n.id === currentVal)) {
+                sel.value = currentVal;
+            }
+        }
+
+        const reporterInput = document.getElementById('errata-reporter-input');
+        if (reporterInput) {
+            if (isLoggedIn()) {
+                reporterInput.value = `@${state.user.username}`;
+                reporterInput.disabled = true;
+            } else {
+                if (reporterInput.disabled) reporterInput.value = '';
+                reporterInput.disabled = false;
+            }
+        }
+    }
+
+    async function submitErrataForm(e) {
+        e.preventDefault();
+        const noteId = document.getElementById('errata-note-select').value;
+        const locationHint = document.getElementById('errata-location-input').value.trim();
+        const reporterName = document.getElementById('errata-reporter-input').value.trim();
+        const content = document.getElementById('errata-content-input').value.trim();
+
+        if (!noteId || !content) {
+            showToast(global.t('errataNeedFields'));
+            return;
+        }
+
+        const btn = document.getElementById('errata-submit-btn');
+        btn.disabled = true;
+        try {
+            await API.submitErrata({
+                noteId,
+                locationHint,
+                reporterName: isLoggedIn() ? '' : reporterName,
+                content
+            });
+            document.getElementById('errata-location-input').value = '';
+            document.getElementById('errata-content-input').value = '';
+            if (!isLoggedIn()) {
+                document.getElementById('errata-reporter-input').value = '';
+            }
+            if (isAdmin() && state.adminSummary) {
+                state.adminSummary.openErrata = Number(state.adminSummary.openErrata || 0) + 1;
+                updateRoleVisibility();
+            }
+            showToast(global.t('errataSuccessToast'));
+        } catch (err) {
+            showToast(err.message);
+        } finally {
+            btn.disabled = false;
+        }
     }
 
     function renderNotes() {
@@ -582,14 +870,28 @@
                     <p>${esc(global.t('notesEmpty'))}</p>
                 </div>
             `;
+            renderErrataFormOptions();
             return;
         }
+
+        const admin = isAdmin();
+        const logged = isLoggedIn();
 
         grid.innerHTML = filtered.map((n, idx) => {
             const fmtClass = n.type === 'pdf' ? 'pdf' : 'md';
             const tagsHtml = (n.tags || []).slice(0, 3).map(tg => `<span>#${esc(tg)}</span>`).join('');
             const formulaHtml = n.formula ? `<div class="note-formula-box">$$${MD.escapeHtml(n.formula)}$$</div>` : '';
             const sizeMeta = n.type === 'pdf' ? formatSize(n.size) : (n.fileName || '');
+
+            const downloadBtnHtml = logged
+                ? `<button type="button" class="btn-icon" data-action="download" title="${esc(global.t('downloadBtn'))}">${SK.ICONS.download}</button>`
+                : `<button type="button" class="btn-icon" data-action="need-login" title="${esc(global.t('authNeedLoginDownload'))}">${SK.ICONS.lock}</button>`;
+
+            const adminBtnsHtml = admin ? `
+                <button type="button" class="btn-icon" data-action="edit" title="${esc(global.t('editBtn'))}">${SK.ICONS.edit}</button>
+                <button type="button" class="btn-icon" data-action="delete" title="${esc(global.t('deleteBtn'))}">${SK.ICONS.trash}</button>
+            ` : '';
+
             return `
                 <article class="sketch-card interactive interactive-tilt card-deal note-card" style="--i:${idx}" data-note-id="${esc(n.id)}">
                     <div class="note-card-top">
@@ -606,9 +908,8 @@
                         <div class="note-tags-mini">${tagsHtml}</div>
                         <div class="note-card-actions">
                             <button type="button" class="btn-sketch subtle sm" data-action="read">${esc(global.t('readBtn'))}</button>
-                            <button type="button" class="btn-icon" data-action="edit" title="${esc(global.t('editBtn'))}">${SK.ICONS.edit}</button>
-                            <button type="button" class="btn-icon" data-action="download" title="${esc(global.t('downloadBtn'))}">${SK.ICONS.download}</button>
-                            <button type="button" class="btn-icon" data-action="delete" title="${esc(global.t('deleteBtn'))}">${SK.ICONS.trash}</button>
+                            ${downloadBtnHtml}
+                            ${adminBtnsHtml}
                         </div>
                     </div>
                 </article>
@@ -630,10 +931,12 @@
                 if (action === 'read') openNoteById(id);
                 else if (action === 'edit') openNoteModal({ editId: id });
                 else if (action === 'download') downloadNoteById(id);
+                else if (action === 'need-login') openAuthModal('login', global.t('authLoginToDownloadTip'));
                 else if (action === 'delete') deleteNoteById(id);
             });
         });
 
+        renderErrataFormOptions();
         MD.typesetMath(grid);
     }
 
@@ -653,6 +956,7 @@
     }
 
     function openNoteModal(opts = {}) {
+        if (!isAdmin()) return;
         state.editingNoteId = opts.editId || null;
         state.pendingNoteFile = null;
         document.getElementById('note-file-input').value = '';
@@ -739,6 +1043,7 @@
 
     async function saveNoteForm(e) {
         e.preventDefault();
+        if (!isAdmin()) return;
         const existing = state.editingNoteId ? state.notes.find(n => n.id === state.editingNoteId) : null;
         let cat = document.getElementById('note-cat-select').value;
         if (cat === '__custom__') {
@@ -748,74 +1053,75 @@
         const titleInput = document.getElementById('note-title-input').value.trim();
         const summary = document.getElementById('note-summary-input').value.trim();
         const formula = document.getElementById('note-formula-input').value.trim().replace(/^\$\$|\$\$$/g, '');
-        const tags = document.getElementById('note-tags-input').value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+        const tagsStr = document.getElementById('note-tags-input').value;
+        const tags = tagsStr.split(/[,，]/).map(s => s.trim()).filter(Boolean);
         const mdContent = document.getElementById('note-md-textarea').value;
 
-        let record;
-        if (existing) {
-            record = Object.assign({}, existing, {
-                title: titleInput || existing.title,
-                category: cat,
-                summary,
-                formula,
-                tags
-            });
-            if (existing.type === 'md') {
-                record.content = mdContent;
-                record.size = new Blob([mdContent]).size;
+        try {
+            let res;
+            if (existing) {
+                if (existing.type === 'pdf' && state.pendingNoteFile && state.pendingNoteFile.type === 'pdf') {
+                    const fd = new FormData();
+                    fd.append('file', state.pendingNoteFile.file);
+                    fd.append('title', titleInput || existing.title);
+                    fd.append('category', cat);
+                    fd.append('summary', summary);
+                    fd.append('formula', formula);
+                    fd.append('tags', tags.join(','));
+                    res = await API.updateNote(existing.id, fd);
+                } else {
+                    res = await API.updateNote(existing.id, {
+                        title: titleInput || existing.title,
+                        category: cat,
+                        summary,
+                        formula,
+                        tags,
+                        content: existing.type === 'md' ? mdContent : undefined
+                    });
+                }
             } else if (state.pendingNoteFile && state.pendingNoteFile.type === 'pdf') {
-                const buf = await state.pendingNoteFile.file.arrayBuffer();
-                record.fileName = state.pendingNoteFile.file.name;
-                record.size = state.pendingNoteFile.file.size;
-                record.pdfData = buf;
+                const f = state.pendingNoteFile.file;
+                const fd = new FormData();
+                fd.append('file', f);
+                fd.append('title', titleInput || f.name.replace(/\.pdf$/i, ''));
+                fd.append('category', cat);
+                fd.append('summary', summary);
+                fd.append('formula', formula);
+                fd.append('tags', (tags.length ? tags : ['PDF']).join(','));
+                res = await API.createPdfNote(fd);
+            } else {
+                if (!titleInput && !mdContent.trim()) {
+                    return showToast(global.t('toastNeedTitleOrBody'));
+                }
+                const fileSlug = (titleInput || 'note').replace(/[^\w\u4e00-\u9fa5-]+/g, '-').toLowerCase() + '.md';
+                res = await API.createMarkdownNote({
+                    title: titleInput || 'Untitled Note',
+                    category: cat,
+                    summary,
+                    formula,
+                    tags,
+                    fileName: (state.pendingNoteFile && state.pendingNoteFile.file.name) || fileSlug,
+                    content: mdContent
+                });
             }
-        } else if (state.pendingNoteFile && state.pendingNoteFile.type === 'pdf') {
-            const f = state.pendingNoteFile.file;
-            const buf = await f.arrayBuffer();
-            record = {
-                id: 'note_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-                type: 'pdf',
-                category: cat,
-                title: titleInput || f.name.replace(/\.pdf$/i, ''),
-                summary,
-                formula,
-                tags: tags.length ? tags : ['PDF'],
-                date: new Date().toISOString().slice(0, 10),
-                fileName: f.name,
-                size: f.size,
-                pdfData: buf
-            };
-        } else {
-            if (!titleInput && !mdContent.trim()) {
-                return showToast(global.t('toastNeedTitleOrBody'));
-            }
-            const fileSlug = (titleInput || 'note').replace(/[^\w\u4e00-\u9fa5-]+/g, '-').toLowerCase() + '.md';
-            record = {
-                id: 'note_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-                type: 'md',
-                category: cat,
-                title: titleInput || 'Untitled Note',
-                summary,
-                formula,
-                tags,
-                date: new Date().toISOString().slice(0, 10),
-                fileName: (state.pendingNoteFile && state.pendingNoteFile.file.name) || fileSlug,
-                size: new Blob([mdContent]).size,
-                content: mdContent
-            };
+
+            const record = res.note;
+            const idx = state.notes.findIndex(n => n.id === record.id);
+            if (idx >= 0) state.notes[idx] = record;
+            else state.notes.unshift(record);
+
+            closeModal('note-modal');
+            renderNotes();
+            renderProfile();
+            showToast(global.t('toastSaved'));
+        } catch (err) {
+            showToast(err.message);
         }
-
-        await DB.saveNote(record);
-        const idx = state.notes.findIndex(n => n.id === record.id);
-        if (idx >= 0) state.notes[idx] = record;
-        else state.notes.unshift(record);
-
-        closeModal('note-modal');
-        renderNotes();
-        renderProfile();
-        showToast(global.t('toastSaved'));
     }
 
+    // ======================================================================
+    // Unified Fullscreen Reader + PDF.js View-Only Canvas Engine
+    // ======================================================================
     function getReaderFilteredNotes() {
         const q = (state.readerFilter.query || '').trim().toLowerCase();
         return [...state.notes]
@@ -891,8 +1197,100 @@
         if (target) openNoteById(target.id);
     }
 
+    function updatePdfToolbar() {
+        document.getElementById('pdf-page-indicator').textContent = `${state.pdfCurrentPage} / ${state.pdfTotalPages}`;
+        document.getElementById('pdf-zoom-label').textContent = `${Math.round(state.pdfZoom * 100)}%`;
+        document.getElementById('pdf-prev-btn').disabled = state.pdfCurrentPage <= 1;
+        document.getElementById('pdf-next-btn').disabled = state.pdfCurrentPage >= state.pdfTotalPages;
+        document.getElementById('pdf-guest-pill').style.display = isLoggedIn() ? 'none' : 'inline-flex';
+    }
+
+    async function renderPdfPages() {
+        const container = document.getElementById('pdf-canvas-container');
+        if (!state.pdfDoc || !container) return;
+        const mySeq = ++state.pdfRenderSeq;
+        container.innerHTML = '';
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const total = state.pdfDoc.numPages;
+        state.pdfTotalPages = total;
+        updatePdfToolbar();
+
+        for (let pageNum = 1; pageNum <= total; pageNum++) {
+            if (mySeq !== state.pdfRenderSeq) return;
+            const page = await state.pdfDoc.getPage(pageNum);
+            const viewport = page.getViewport({ scale: state.pdfZoom });
+
+            const sheet = document.createElement('div');
+            sheet.className = 'pdf-page-sheet';
+            sheet.dataset.pageNum = String(pageNum);
+
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.floor(viewport.width * dpr);
+            canvas.height = Math.floor(viewport.height * dpr);
+            canvas.style.width = `${Math.floor(viewport.width)}px`;
+            canvas.style.height = `${Math.floor(viewport.height)}px`;
+
+            const numLabel = document.createElement('div');
+            numLabel.className = 'pdf-page-num';
+            numLabel.textContent = `${pageNum} / ${total}`;
+
+            sheet.appendChild(canvas);
+            sheet.appendChild(numLabel);
+            container.appendChild(sheet);
+
+            const ctx = canvas.getContext('2d');
+            ctx.scale(dpr, dpr);
+            await page.render({ canvasContext: ctx, viewport }).promise;
+        }
+    }
+
+    async function loadPdfInCanvas(note) {
+        const container = document.getElementById('pdf-canvas-container');
+        const scrollWrap = document.getElementById('pdf-canvas-scroll');
+        container.innerHTML = `<div class="pdf-status-msg">${esc(global.t('pdfLoading'))}</div>`;
+        if (scrollWrap) scrollWrap.scrollTop = 0;
+
+        if (state.pdfDoc) {
+            try { state.pdfDoc.destroy(); } catch (_) {}
+            state.pdfDoc = null;
+        }
+        state.pdfCurrentPage = 1;
+        state.pdfTotalPages = 1;
+        updatePdfToolbar();
+
+        try {
+            const resp = await fetch(API.getNotePdfViewUrl(note.id), { credentials: 'include' });
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            const data = new Uint8Array(await resp.arrayBuffer());
+
+            if (!global.pdfjsLib) {
+                throw new Error('PDF.js not loaded');
+            }
+            global.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_SRC;
+            const task = global.pdfjsLib.getDocument({ data });
+            state.pdfDoc = await task.promise;
+            state.pdfTotalPages = state.pdfDoc.numPages;
+            state.pdfCurrentPage = 1;
+            await renderPdfPages();
+        } catch (err) {
+            console.error('PDF render error:', err);
+            container.innerHTML = `<div class="pdf-status-msg">${esc(global.t('pdfLoadError'))}</div>`;
+        }
+    }
+
+    function scrollToPdfPage(pageNum) {
+        const target = Math.max(1, Math.min(state.pdfTotalPages, pageNum));
+        state.pdfCurrentPage = target;
+        updatePdfToolbar();
+        const sheet = document.querySelector(`#pdf-canvas-container .pdf-page-sheet[data-page-num="${target}"]`);
+        if (sheet) {
+            sheet.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+    }
+
     async function openNoteById(id) {
-        const note = await DB.getNote(id);
+        const note = state.notes.find(n => n.id === id);
         if (!note) return;
         state.activeReaderNote = note;
 
@@ -902,6 +1300,9 @@
         const titleEl = document.getElementById('reader-title');
         const metaEl = document.getElementById('reader-meta');
         const newTabBtn = document.getElementById('reader-newtab-btn');
+        const editBtn = document.getElementById('reader-edit-btn');
+        const dlBtn = document.getElementById('reader-download-btn');
+        const loginDlBtn = document.getElementById('reader-login-download-btn');
         const mdPane = document.getElementById('md-reader-pane');
         const pdfPane = document.getElementById('pdf-reader-pane');
 
@@ -912,23 +1313,20 @@
         titleEl.textContent = note.title;
         metaEl.textContent = note.type === 'pdf' ? formatSize(note.size) : (note.date || '');
 
+        const logged = isLoggedIn();
+        const admin = isAdmin();
+        editBtn.style.display = admin ? 'inline-flex' : 'none';
+        dlBtn.style.display = logged ? 'inline-flex' : 'none';
+        loginDlBtn.style.display = logged ? 'none' : 'inline-flex';
+        newTabBtn.style.display = (logged && note.type === 'pdf') ? 'inline-flex' : 'none';
+
         if (note.type === 'pdf') {
-            if (state.activePdfBlobUrl) URL.revokeObjectURL(state.activePdfBlobUrl);
-            const blob = new Blob([note.pdfData], { type: 'application/pdf' });
-            state.activePdfBlobUrl = URL.createObjectURL(blob);
-            document.getElementById('pdf-viewer-frame').src = state.activePdfBlobUrl;
             mdPane.classList.remove('active');
             pdfPane.classList.add('active');
-            newTabBtn.style.display = 'inline-flex';
+            loadPdfInCanvas(note);
         } else {
-            if (state.activePdfBlobUrl) {
-                URL.revokeObjectURL(state.activePdfBlobUrl);
-                state.activePdfBlobUrl = null;
-            }
-            document.getElementById('pdf-viewer-frame').src = '';
             pdfPane.classList.remove('active');
             mdPane.classList.add('active');
-            newTabBtn.style.display = 'none';
 
             document.getElementById('md-paper-title').textContent = note.title;
             document.getElementById('md-paper-sub').innerHTML = `
@@ -973,37 +1371,127 @@
 
     function closeReaders() {
         document.getElementById('note-reader').classList.remove('active');
-        document.getElementById('pdf-viewer-frame').src = '';
-        if (state.activePdfBlobUrl) {
-            URL.revokeObjectURL(state.activePdfBlobUrl);
-            state.activePdfBlobUrl = null;
+        state.pdfRenderSeq++;
+        if (state.pdfDoc) {
+            try { state.pdfDoc.destroy(); } catch (_) {}
+            state.pdfDoc = null;
         }
+        const pdfBox = document.getElementById('pdf-canvas-container');
+        if (pdfBox) pdfBox.innerHTML = '';
         if (!document.querySelector('.modal-backdrop.active')) {
             document.body.style.overflow = '';
         }
     }
 
-    async function downloadNoteById(id) {
-        const note = await DB.getNote(id);
-        if (!note) return;
-        const blob = note.type === 'pdf'
-            ? new Blob([note.pdfData], { type: 'application/pdf' })
-            : new Blob([note.content || ''], { type: 'text/markdown;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
+    function downloadNoteById(id) {
+        if (!isLoggedIn()) {
+            openAuthModal('login', global.t('authLoginToDownloadTip'));
+            return;
+        }
         const a = document.createElement('a');
-        a.href = url;
-        a.download = note.fileName || (note.title + (note.type === 'pdf' ? '.pdf' : '.md'));
+        a.href = API.getNoteDownloadUrl(id);
+        a.rel = 'noopener';
+        document.body.appendChild(a);
         a.click();
-        URL.revokeObjectURL(url);
+        a.remove();
     }
 
     async function deleteNoteById(id) {
+        if (!isAdmin()) return;
         if (!confirm(global.t('confirmDeleteNote'))) return;
-        await DB.deleteNote(id);
-        state.notes = state.notes.filter(n => n.id !== id);
-        renderNotes();
-        renderProfile();
-        showToast(global.t('toastDeleted'));
+        try {
+            await API.deleteNote(id);
+            state.notes = state.notes.filter(n => n.id !== id);
+            renderNotes();
+            renderProfile();
+            showToast(global.t('toastDeleted'));
+        } catch (err) {
+            showToast(err.message);
+        }
+    }
+
+    // ======================================================================
+    // Shared Comments Renderer (Thoughts & Life Sharing)
+    // ======================================================================
+    function getCommentsFor(targetType, targetId) {
+        return state.comments.filter(c => c.targetType === targetType && c.targetId === targetId);
+    }
+
+    function buildCommentsMarkup(targetType, targetId) {
+        const list = getCommentsFor(targetType, targetId);
+        const listHtml = list.length
+            ? `<div class="comments-list">${list.map(c => `
+                <div class="comment-item ${c.authorRole === 'admin' ? 'by-admin' : ''}">
+                    <div class="comment-meta">
+                        <div class="comment-author-wrap">
+                            <span class="comment-author">@${esc(c.authorUsername)}</span>
+                            ${c.authorRole === 'admin' ? `<span class="comment-role-badge">${esc(global.t('authAdminBadge'))}</span>` : ''}
+                            <span class="comment-time">${esc(formatDateTime(c.createdAt))}</span>
+                        </div>
+                        ${c.canDelete ? `<button type="button" class="comment-del-btn" data-del-comment="${esc(c.id)}" title="${esc(global.t('deleteBtn'))}">${SK.ICONS.trash}</button>` : ''}
+                    </div>
+                    <div class="comment-body">${esc(c.content)}</div>
+                </div>
+            `).join('')}</div>`
+            : `<div class="comments-empty">${esc(global.t('commentsEmpty'))}</div>`;
+
+        const inputHtml = isLoggedIn()
+            ? `<form class="comment-form" data-comment-form="${esc(targetType)}:${esc(targetId)}">
+                    <textarea class="textarea-sketch" placeholder="${esc(global.t('commentPlaceholder'))}" maxlength="1000" required></textarea>
+                    <div class="comment-form-foot">
+                        <button type="submit" class="btn-sketch primary sm">${esc(global.t('commentSubmitBtn'))}</button>
+                    </div>
+               </form>`
+            : `<div class="comment-guest-bar">
+                    <span class="comment-guest-bar-left">${SK.ICONS.lock}<span>${esc(global.t('commentGuestPrompt'))}</span></span>
+                    <button type="button" class="btn-sketch subtle sm" data-open-auth-comment="1">${esc(global.t('commentGuestLoginBtn'))}</button>
+               </div>`;
+
+        return listHtml + inputHtml;
+    }
+
+    function wireCommentsEvents(container, targetType, targetId, onUpdated) {
+        container.querySelectorAll('[data-open-auth-comment]').forEach(btn => {
+            btn.addEventListener('click', () => openAuthModal('login', global.t('commentGuestPrompt')));
+        });
+
+        container.querySelectorAll('[data-del-comment]').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                if (!confirm(global.t('confirmDeleteComment'))) return;
+                const cid = btn.dataset.delComment;
+                try {
+                    await API.deleteComment(cid);
+                    state.comments = state.comments.filter(c => c.id !== cid);
+                    onUpdated();
+                    showToast(global.t('commentDeletedToast'));
+                } catch (err) {
+                    showToast(err.message);
+                }
+            });
+        });
+
+        const form = container.querySelector('.comment-form');
+        if (form) {
+            form.addEventListener('submit', async (e) => {
+                e.preventDefault();
+                const ta = form.querySelector('textarea');
+                const btn = form.querySelector('button[type="submit"]');
+                const content = ta.value.trim();
+                if (!content) return;
+                btn.disabled = true;
+                try {
+                    const res = await API.createComment({ targetType, targetId, content });
+                    state.comments.push(res.comment);
+                    ta.value = '';
+                    onUpdated();
+                    showToast(global.t('commentPostedToast'));
+                } catch (err) {
+                    showToast(err.message);
+                } finally {
+                    btn.disabled = false;
+                }
+            });
+        }
     }
 
     // ======================================================================
@@ -1012,6 +1500,7 @@
     function renderMoodPicker() {
         const moods = global.t('moods');
         const wrap = document.getElementById('composer-moods');
+        if (!wrap) return;
         wrap.innerHTML = Object.keys(SK.MOOD_ICONS).map(m => `
             <button type="button" class="mood-btn ${state.composerMood === m ? 'active' : ''}" data-mood="${m}">
                 ${SK.MOOD_ICONS[m]}<span>${esc(moods[m] || m)}</span>
@@ -1027,6 +1516,7 @@
 
     function renderComposerThumbs() {
         const wrap = document.getElementById('composer-thumbs');
+        if (!wrap) return;
         wrap.innerHTML = state.composerImages.map((src, idx) => `
             <div class="composer-thumb">
                 <img src="${esc(src)}" alt="attachment">
@@ -1042,6 +1532,7 @@
     }
 
     function expandComposer(thought = null) {
+        if (!isAdmin()) return;
         const box = document.getElementById('thought-composer');
         box.classList.add('expanded');
         if (thought) {
@@ -1077,46 +1568,41 @@
 
     async function publishThought(e) {
         e.preventDefault();
+        if (!isAdmin()) return;
         const title = document.getElementById('thought-title-input').value.trim();
         const content = document.getElementById('thought-body-input').value.trim();
         if (!content && !title) return showToast(global.t('toastNeedTitleOrBody'));
 
         const tags = document.getElementById('thought-tags-input').value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
         const pinned = document.getElementById('thought-pin-input').checked;
+        const payload = {
+            title,
+            content,
+            mood: state.composerMood,
+            tags,
+            pinned,
+            images: state.composerImages.slice()
+        };
 
-        let post;
-        if (state.editingThoughtId) {
-            const existing = state.thoughts.find(x => x.id === state.editingThoughtId);
-            post = Object.assign({}, existing, {
-                title,
-                content,
-                mood: state.composerMood,
-                tags,
-                pinned,
-                images: state.composerImages.slice()
-            });
-        } else {
-            post = {
-                id: 'th_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-                title,
-                content,
-                mood: state.composerMood,
-                tags,
-                pinned,
-                images: state.composerImages.slice(),
-                createdAt: new Date().toISOString()
-            };
+        try {
+            let res;
+            if (state.editingThoughtId) {
+                res = await API.updateThought(state.editingThoughtId, payload);
+            } else {
+                res = await API.createThought(payload);
+            }
+            const post = res.thought;
+            const idx = state.thoughts.findIndex(x => x.id === post.id);
+            if (idx >= 0) state.thoughts[idx] = post;
+            else state.thoughts.unshift(post);
+
+            collapseComposer();
+            renderThoughts();
+            renderProfile();
+            showToast(global.t('toastSaved'));
+        } catch (err) {
+            showToast(err.message);
         }
-
-        await DB.saveThought(post);
-        const idx = state.thoughts.findIndex(x => x.id === post.id);
-        if (idx >= 0) state.thoughts[idx] = post;
-        else state.thoughts.unshift(post);
-
-        collapseComposer();
-        renderThoughts();
-        renderProfile();
-        showToast(global.t('toastSaved'));
     }
 
     function renderThoughts() {
@@ -1158,7 +1644,9 @@
             return;
         }
 
+        const admin = isAdmin();
         const moods = global.t('moods');
+
         stream.innerHTML = sorted.map((th, idx) => {
             const rendered = MD.renderMarkdown(th.content || '');
             const moodIcon = SK.MOOD_ICONS[th.mood] || SK.MOOD_ICONS.tea;
@@ -1170,6 +1658,9 @@
                     </button>`).join('')}</div>`
                 : '';
 
+            const cmtCount = getCommentsFor('thought', th.id).length;
+            const isOpen = state.openThoughtComments.has(th.id) || cmtCount > 0;
+
             return `
                 <article class="sketch-card card-deal thought-post" style="--i:${idx}" data-thought-id="${esc(th.id)}">
                     <div class="thought-meta">
@@ -1178,11 +1669,13 @@
                             <span class="thought-mood">${moodIcon}<span>${esc(moodLabel)}</span></span>
                             ${th.pinned ? `<span class="pin-stamp">${esc(global.t('pinnedLabel'))}</span>` : ''}
                         </div>
-                        <div class="note-card-actions">
-                            <button type="button" class="btn-icon" data-tact="pin" title="${esc(th.pinned ? global.t('unpinAction') : global.t('pinAction'))}">${SK.ICONS.pin}</button>
-                            <button type="button" class="btn-icon" data-tact="edit" title="${esc(global.t('editBtn'))}">${SK.ICONS.edit}</button>
-                            <button type="button" class="btn-icon" data-tact="delete" title="${esc(global.t('deleteBtn'))}">${SK.ICONS.trash}</button>
-                        </div>
+                        ${admin ? `
+                            <div class="note-card-actions">
+                                <button type="button" class="btn-icon" data-tact="pin" title="${esc(th.pinned ? global.t('unpinAction') : global.t('pinAction'))}">${SK.ICONS.pin}</button>
+                                <button type="button" class="btn-icon" data-tact="edit" title="${esc(global.t('editBtn'))}">${SK.ICONS.edit}</button>
+                                <button type="button" class="btn-icon" data-tact="delete" title="${esc(global.t('deleteBtn'))}">${SK.ICONS.trash}</button>
+                            </div>
+                        ` : ''}
                     </div>
                     ${th.title ? `<h3 class="thought-title">${esc(th.title)}</h3>` : ''}
                     <div class="md-body">${rendered.html}</div>
@@ -1191,6 +1684,13 @@
                         <div class="thought-tags">
                             ${(th.tags || []).map(tg => `<button type="button" class="tag-link" data-jump-tag="${esc(tg)}">#${esc(tg)}</button>`).join('')}
                         </div>
+                        <button type="button" class="comments-toggle-btn ${isOpen ? 'open' : ''}" data-toggle-comments="${esc(th.id)}">
+                            ${SK.ICONS.comment}
+                            <span>${cmtCount} ${esc(global.t('commentsLabel'))}</span>
+                        </button>
+                    </div>
+                    <div class="comments-box" data-comments-panel="${esc(th.id)}" style="display:${isOpen ? 'block' : 'none'};">
+                        ${buildCommentsMarkup('thought', th.id)}
                     </div>
                 </article>
             `;
@@ -1199,45 +1699,71 @@
         stream.querySelectorAll('.thought-post').forEach(postEl => {
             const id = postEl.dataset.thoughtId;
             const post = state.thoughts.find(x => x.id === id);
+
             postEl.querySelectorAll('[data-tact]').forEach(btn => {
                 btn.addEventListener('click', async () => {
+                    if (!isAdmin()) return;
                     const act = btn.dataset.tact;
-                    if (act === 'pin') {
-                        post.pinned = !post.pinned;
-                        await DB.saveThought(post);
-                        renderThoughts();
-                    } else if (act === 'edit') {
-                        expandComposer(post);
-                        window.scrollTo({ top: 0, behavior: 'smooth' });
-                    } else if (act === 'delete') {
-                        if (!confirm(global.t('confirmDeleteThought'))) return;
-                        await DB.deleteThought(id);
-                        state.thoughts = state.thoughts.filter(x => x.id !== id);
-                        renderThoughts();
-                        renderProfile();
-                        showToast(global.t('toastDeleted'));
+                    try {
+                        if (act === 'pin') {
+                            const res = await API.updateThought(id, { pinned: !post.pinned });
+                            post.pinned = res.thought.pinned;
+                            renderThoughts();
+                        } else if (act === 'edit') {
+                            expandComposer(post);
+                            window.scrollTo({ top: 0, behavior: 'smooth' });
+                        } else if (act === 'delete') {
+                            if (!confirm(global.t('confirmDeleteThought'))) return;
+                            await API.deleteThought(id);
+                            state.thoughts = state.thoughts.filter(x => x.id !== id);
+                            state.comments = state.comments.filter(c => !(c.targetType === 'thought' && c.targetId === id));
+                            renderThoughts();
+                            renderProfile();
+                            showToast(global.t('toastDeleted'));
+                        }
+                    } catch (err) {
+                        showToast(err.message);
                     }
                 });
             });
+
             postEl.querySelectorAll('[data-jump-tag]').forEach(tgBtn => {
                 tgBtn.addEventListener('click', () => {
                     state.thoughtsFilter.tag = tgBtn.dataset.jumpTag;
                     renderThoughts();
                 });
             });
+
             postEl.querySelectorAll('[data-img-idx]').forEach(imgBtn => {
                 imgBtn.addEventListener('click', () => {
                     const src = post.images[Number(imgBtn.dataset.imgIdx)];
-                    openLightbox({ imageDataUrl: src, title: post.title || formatDateTime(post.createdAt), caption: '' });
+                    openLightbox({ imageDataUrl: src, title: post.title || formatDateTime(post.createdAt), caption: '' }, false);
                 });
             });
+
+            const toggleBtn = postEl.querySelector('[data-toggle-comments]');
+            const panel = postEl.querySelector('[data-comments-panel]');
+            if (toggleBtn && panel) {
+                toggleBtn.addEventListener('click', () => {
+                    const nowHidden = panel.style.display === 'none';
+                    panel.style.display = nowHidden ? 'block' : 'none';
+                    toggleBtn.classList.toggle('open', nowHidden);
+                    if (nowHidden) state.openThoughtComments.add(id);
+                    else state.openThoughtComments.delete(id);
+                });
+
+                wireCommentsEvents(panel, 'thought', id, () => {
+                    state.openThoughtComments.add(id);
+                    renderThoughts();
+                });
+            }
         });
 
         MD.typesetMath(stream);
     }
 
     // ======================================================================
-    // Section 4: Life Sharing (生活分享)
+    // Section 4: Life Sharing (生活分享) + Lightbox Comments
     // ======================================================================
     function renderLife() {
         const filterWrap = document.getElementById('life-cat-filters');
@@ -1255,12 +1781,15 @@
             .filter(item => state.lifeFilter.category === 'all' || item.category === state.lifeFilter.category)
             .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
 
+        const admin = isAdmin();
         const grid = document.getElementById('life-grid');
         const cardsHtml = items.map((item, idx) => {
             const media = item.imageDataUrl
                 ? `<img src="${esc(item.imageDataUrl)}" alt="${esc(item.title)}">`
                 : (SK.ILLUSTRATIONS[item.sketchKey] || SK.ILLUSTRATIONS.sketchDesk);
             const metaRight = item.location || lifeCatLabel(item.category);
+            const cmtCount = getCommentsFor('life', item.id).length;
+
             return `
                 <article class="polaroid-card card-deal" style="--i:${idx}" data-life-id="${esc(item.id)}">
                     <span class="washi-tape" aria-hidden="true"></span>
@@ -1271,21 +1800,31 @@
                     </div>
                     <h3 class="polaroid-title">${esc(item.title)}</h3>
                     <p class="polaroid-caption">${esc(item.caption || '')}</p>
-                    <div class="polaroid-actions">
-                        <button type="button" class="btn-icon" data-lact="edit" title="${esc(global.t('editBtn'))}">${SK.ICONS.edit}</button>
-                        <button type="button" class="btn-icon" data-lact="delete" title="${esc(global.t('deleteBtn'))}">${SK.ICONS.trash}</button>
+                    <div class="polaroid-foot-row">
+                        <span class="polaroid-comment-chip">${SK.ICONS.comment}<span>${cmtCount} ${esc(global.t('commentsLabel'))}</span></span>
+                        ${admin ? `
+                            <div style="display:flex;gap:0.3rem;">
+                                <button type="button" class="btn-icon" data-lact="edit" title="${esc(global.t('editBtn'))}">${SK.ICONS.edit}</button>
+                                <button type="button" class="btn-icon" data-lact="delete" title="${esc(global.t('deleteBtn'))}">${SK.ICONS.trash}</button>
+                            </div>
+                        ` : ''}
                     </div>
                 </article>
             `;
         }).join('');
 
-        const unwrittenCard = `
+        const unwrittenCard = admin ? `
             <div class="unwritten-card" id="life-unwritten-trigger">
                 ${SK.ILLUSTRATIONS.unwrittenPage}
                 <h4>${esc(global.t('unwrittenTitle'))}</h4>
                 <p>${esc(global.t('unwrittenDesc'))}</p>
             </div>
-        `;
+        ` : (!items.length ? `
+            <div class="draft-frame empty-sketch">
+                ${SK.ILLUSTRATIONS.unwrittenPage}
+                <p>${esc(global.t('lifeEmpty'))}</p>
+            </div>
+        ` : '');
 
         grid.innerHTML = cardsHtml + unwrittenCard;
 
@@ -1295,7 +1834,7 @@
             card.addEventListener('click', (e) => {
                 const act = e.target.closest('[data-lact]');
                 if (!act) {
-                    openLightbox(item);
+                    openLightbox(item, true);
                     return;
                 }
                 e.stopPropagation();
@@ -1307,10 +1846,14 @@
             });
         });
 
-        document.getElementById('life-unwritten-trigger').addEventListener('click', () => openLifeModal(null));
+        const trigger = document.getElementById('life-unwritten-trigger');
+        if (trigger) {
+            trigger.addEventListener('click', () => openLifeModal(null));
+        }
     }
 
     function openLifeModal(id = null) {
+        if (!isAdmin()) return;
         state.editingLifeId = id;
         const item = id ? state.life.find(x => x.id === id) : null;
         state.pendingLifePhoto = item ? (item.imageDataUrl || '') : '';
@@ -1346,12 +1889,12 @@
 
     async function saveLifeForm(e) {
         e.preventDefault();
+        if (!isAdmin()) return;
         const title = document.getElementById('life-title-input').value.trim();
         const caption = document.getElementById('life-caption-input').value.trim();
         if (!title && !caption) return showToast(global.t('toastNeedTitleOrBody'));
 
-        const item = {
-            id: state.editingLifeId || ('life_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6)),
+        const payload = {
             title: title || 'Untitled Moment',
             category: document.getElementById('life-cat-select').value,
             date: document.getElementById('life-date-input').value || new Date().toISOString().slice(0, 10),
@@ -1361,25 +1904,63 @@
             sketchKey: document.getElementById('life-sketch-select').value
         };
 
-        await DB.saveLifeItem(item);
-        const idx = state.life.findIndex(x => x.id === item.id);
-        if (idx >= 0) state.life[idx] = item;
-        else state.life.unshift(item);
+        try {
+            let res;
+            if (state.editingLifeId) {
+                res = await API.updateLife(state.editingLifeId, payload);
+            } else {
+                res = await API.createLife(payload);
+            }
+            const item = res.item;
+            const idx = state.life.findIndex(x => x.id === item.id);
+            if (idx >= 0) state.life[idx] = item;
+            else state.life.unshift(item);
 
-        closeModal('life-modal');
-        renderLife();
-        showToast(global.t('toastSaved'));
+            closeModal('life-modal');
+            renderLife();
+            renderProfile();
+            showToast(global.t('toastSaved'));
+        } catch (err) {
+            showToast(err.message);
+        }
     }
 
     async function deleteLifeItem(id) {
+        if (!isAdmin()) return;
         if (!confirm(global.t('confirmDeleteLife'))) return;
-        await DB.deleteLifeItem(id);
-        state.life = state.life.filter(x => x.id !== id);
-        renderLife();
-        showToast(global.t('toastDeleted'));
+        try {
+            await API.deleteLife(id);
+            state.life = state.life.filter(x => x.id !== id);
+            state.comments = state.comments.filter(c => !(c.targetType === 'life' && c.targetId === id));
+            renderLife();
+            renderProfile();
+            showToast(global.t('toastDeleted'));
+        } catch (err) {
+            showToast(err.message);
+        }
     }
 
-    function openLightbox(item) {
+    function renderLightboxComments(lifeId) {
+        const wrap = document.getElementById('lightbox-comments-wrap');
+        if (!wrap) return;
+        if (!lifeId) {
+            wrap.style.display = 'none';
+            wrap.innerHTML = '';
+            return;
+        }
+        const cnt = getCommentsFor('life', lifeId).length;
+        wrap.style.display = 'block';
+        wrap.innerHTML = `
+            <h4 class="lightbox-comments-title">${SK.ICONS.comment}<span>${esc(global.t('commentsLabel'))} (${cnt})</span></h4>
+            ${buildCommentsMarkup('life', lifeId)}
+        `;
+        wireCommentsEvents(wrap, 'life', lifeId, () => {
+            renderLightboxComments(lifeId);
+            renderLife();
+        });
+    }
+
+    function openLightbox(item, enableComments = false) {
         if (!item) return;
         const media = document.getElementById('lightbox-media');
         if (item.imageDataUrl) {
@@ -1390,29 +1971,388 @@
         document.getElementById('lightbox-title').textContent = item.title || '';
         document.getElementById('lightbox-meta').textContent = [item.date, item.location].filter(Boolean).join(' · ');
         document.getElementById('lightbox-caption').textContent = item.caption || '';
+
+        state.activeLightboxLifeId = enableComments && item.id ? item.id : null;
+        renderLightboxComments(state.activeLightboxLifeId);
         openModal('lightbox-modal');
     }
 
     // ======================================================================
-    // Backup & Restore
+    // Section 5: Admin Console (Registrations + Gmail, Errata, Mail Logs, Security)
+    // ======================================================================
+    async function loadAdminData() {
+        if (!isAdmin()) return;
+        try {
+            const [usersRes, errataRes, mailRes] = await Promise.all([
+                API.adminGetUsers(),
+                API.adminGetErrata(),
+                API.adminGetMailLogs()
+            ]);
+            state.adminUsers = (usersRes.users || []).filter(u => u.role !== 'admin');
+            state.adminMailConfigured = Boolean(usersRes.mailConfigured);
+            state.adminErrata = errataRes.errata || [];
+            state.adminMailLogs = mailRes.logs || [];
+
+            state.adminSummary = {
+                pendingUsers: state.adminUsers.filter(u => u.status === 'pending').length,
+                openErrata: state.adminErrata.filter(e => e.status === 'open').length,
+                mailConfigured: state.adminMailConfigured
+            };
+            updateRoleVisibility();
+            renderAdminConsole();
+        } catch (err) {
+            showToast(err.message);
+        }
+    }
+
+    function mailBadgeHtml(status) {
+        if (status === 'sent') return `<span class="status-pill sent">${SK.ICONS.mail}<span>${esc(global.t('adminMailSentBadge'))}</span></span>`;
+        if (status === 'logged_preview') return `<span class="status-pill preview">${SK.ICONS.mail}<span>${esc(global.t('adminMailPreviewBadge'))}</span></span>`;
+        if (status === 'failed') return `<span class="status-pill failed">${SK.ICONS.mail}<span>${esc(global.t('adminMailFailedBadge'))}</span></span>`;
+        return '';
+    }
+
+    function renderAdminConsole() {
+        if (!isAdmin()) return;
+
+        const pendingCnt = state.adminUsers.filter(u => u.status === 'pending').length;
+        const approvedCnt = state.adminUsers.filter(u => u.status === 'approved').length;
+        const openErrCnt = state.adminErrata.filter(e => e.status === 'open').length;
+
+        document.getElementById('admin-tab-users-cnt').textContent = String(pendingCnt);
+        document.getElementById('admin-tab-errata-cnt').textContent = String(openErrCnt);
+
+        const kpi = document.getElementById('admin-kpi-strip');
+        kpi.innerHTML = `
+            <div class="admin-kpi-card">
+                <div class="admin-kpi-num">${pendingCnt}</div>
+                <div class="admin-kpi-label">${esc(global.t('adminKpiPending'))}</div>
+            </div>
+            <div class="admin-kpi-card">
+                <div class="admin-kpi-num">${approvedCnt}</div>
+                <div class="admin-kpi-label">${esc(global.t('adminKpiApproved'))}</div>
+            </div>
+            <div class="admin-kpi-card">
+                <div class="admin-kpi-num">${openErrCnt}</div>
+                <div class="admin-kpi-label">${esc(global.t('adminKpiErrata'))}</div>
+            </div>
+            <div class="admin-kpi-card">
+                <div class="admin-kpi-num" style="font-size:1.25rem;padding-top:0.2rem;">${esc(state.adminMailConfigured ? global.t('adminMailReady') : global.t('adminMailPreview'))}</div>
+                <div class="admin-kpi-label">${esc(global.t('adminKpiMail'))}</div>
+            </div>
+        `;
+
+        document.querySelectorAll('#admin-tab-pills button[data-admin-tab]').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.adminTab === state.adminTab);
+        });
+
+        const body = document.getElementById('admin-tab-body');
+
+        // ---- Tab 1: Registrations ----
+        if (state.adminTab === 'users') {
+            const bannerClass = state.adminMailConfigured ? 'admin-banner ready' : 'admin-banner';
+            const bannerText = state.adminMailConfigured ? global.t('adminMailBannerReady') : global.t('adminMailBannerPreview');
+
+            const f = state.adminUserFilter;
+            const list = state.adminUsers.filter(u => f === 'all' || u.status === f);
+            const cntPending = state.adminUsers.filter(u => u.status === 'pending').length;
+            const cntApproved = state.adminUsers.filter(u => u.status === 'approved').length;
+            const cntRejected = state.adminUsers.filter(u => u.status === 'rejected').length;
+
+            body.innerHTML = `
+                <div class="${bannerClass}">${SK.ICONS.mail}<div>${esc(bannerText)}</div></div>
+                <div class="admin-filter-row">
+                    <div class="filter-pills" id="admin-user-filters">
+                        <button type="button" class="pill-btn ${f === 'pending' ? 'active' : ''}" data-uf="pending">${esc(global.t('adminFilterPending'))} (${cntPending})</button>
+                        <button type="button" class="pill-btn ${f === 'approved' ? 'active' : ''}" data-uf="approved">${esc(global.t('adminFilterApproved'))} (${cntApproved})</button>
+                        <button type="button" class="pill-btn ${f === 'rejected' ? 'active' : ''}" data-uf="rejected">${esc(global.t('adminFilterRejected'))} (${cntRejected})</button>
+                        <button type="button" class="pill-btn ${f === 'all' ? 'active' : ''}" data-uf="all">${esc(global.t('adminFilterAll'))} (${state.adminUsers.length})</button>
+                    </div>
+                </div>
+                <div class="admin-list">
+                    ${!list.length ? `<div class="draft-frame empty-sketch"><p>${esc(global.t('adminNoUsers'))}</p></div>` : list.map(u => {
+                        const statusLabel = u.status === 'pending'
+                            ? global.t('adminStatusPending')
+                            : (u.status === 'approved' ? global.t('adminStatusApproved') : global.t('adminStatusRejected'));
+                        return `
+                            <article class="sketch-card admin-card" data-uid="${esc(u.id)}">
+                                <div class="admin-card-head">
+                                    <div>
+                                        <div class="admin-card-title">@${esc(u.username)}</div>
+                                    </div>
+                                    <div class="admin-badges">
+                                        <span class="status-pill ${esc(u.status)}">${esc(statusLabel)}</span>
+                                        ${mailBadgeHtml(u.welcomeMailStatus)}
+                                    </div>
+                                </div>
+                                <div class="admin-kv-grid">
+                                    <div>
+                                        <span class="admin-kv-label">${esc(global.t('adminRealNameTag'))}</span>
+                                        <span class="admin-kv-value highlight-name">${esc(u.realName)}</span>
+                                    </div>
+                                    <div>
+                                        <span class="admin-kv-label">${esc(global.t('adminEmailTag'))}</span>
+                                        <span class="admin-kv-value mono">${esc(u.email)}</span>
+                                    </div>
+                                    <div>
+                                        <span class="admin-kv-label">${esc(global.t('adminSubmittedAt'))}</span>
+                                        <span class="admin-kv-value mono">${esc(formatDateTime(u.createdAt))}</span>
+                                    </div>
+                                    <div>
+                                        <span class="admin-kv-label">${esc(global.t('adminReviewedAt'))}</span>
+                                        <span class="admin-kv-value mono">${esc(u.reviewedAt ? formatDateTime(u.reviewedAt) : '—')}</span>
+                                    </div>
+                                </div>
+                                <div class="admin-card-actions">
+                                    ${u.status !== 'approved' ? `
+                                        <button type="button" class="btn-sketch primary sm" data-uact="approve">
+                                            ${SK.ICONS.check}<span>${esc(global.t('adminApproveBtn'))}</span>
+                                        </button>
+                                    ` : `
+                                        <button type="button" class="btn-sketch subtle sm" data-uact="resend">
+                                            ${SK.ICONS.mail}<span>${esc(global.t('adminResendMailBtn'))}</span>
+                                        </button>
+                                    `}
+                                    ${u.status === 'pending' ? `
+                                        <button type="button" class="btn-sketch subtle sm" data-uact="reject">${esc(global.t('adminRejectBtn'))}</button>
+                                    ` : ''}
+                                    <button type="button" class="btn-sketch subtle danger sm" data-uact="delete">${esc(global.t('adminDeleteUserBtn'))}</button>
+                                </div>
+                            </article>
+                        `;
+                    }).join('')}
+                </div>
+            `;
+
+            body.querySelectorAll('#admin-user-filters button').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    state.adminUserFilter = btn.dataset.uf;
+                    renderAdminConsole();
+                });
+            });
+
+            body.querySelectorAll('.admin-card[data-uid]').forEach(card => {
+                const uid = card.dataset.uid;
+                card.querySelectorAll('[data-uact]').forEach(btn => {
+                    btn.addEventListener('click', async () => {
+                        const act = btn.dataset.uact;
+                        btn.disabled = true;
+                        try {
+                            if (act === 'approve') {
+                                const res = await API.adminApproveUser(uid);
+                                const ms = res.mailResult && res.mailResult.status;
+                                if (ms === 'sent') showToast(global.t('adminApprovedMailSent'));
+                                else if (ms === 'failed') showToast(global.t('adminApprovedMailFailed'));
+                                else showToast(global.t('adminApprovedMailPreview'));
+                                await loadAdminData();
+                            } else if (act === 'resend') {
+                                const res = await API.adminResendMail(uid);
+                                const ms = res.mailResult && res.mailResult.status;
+                                if (ms === 'sent') showToast(global.t('adminApprovedMailSent'));
+                                else if (ms === 'failed') showToast(global.t('adminApprovedMailFailed'));
+                                else showToast(global.t('adminApprovedMailPreview'));
+                                await loadAdminData();
+                            } else if (act === 'reject') {
+                                if (!confirm(global.t('adminConfirmReject'))) { btn.disabled = false; return; }
+                                await API.adminRejectUser(uid);
+                                showToast(global.t('adminRejectedToast'));
+                                await loadAdminData();
+                            } else if (act === 'delete') {
+                                if (!confirm(global.t('adminConfirmDeleteUser'))) { btn.disabled = false; return; }
+                                await API.adminDeleteUser(uid);
+                                showToast(global.t('toastDeleted'));
+                                await loadAdminData();
+                            }
+                        } catch (err) {
+                            showToast(err.message);
+                            btn.disabled = false;
+                        }
+                    });
+                });
+            });
+            return;
+        }
+
+        // ---- Tab 2: Study Notes Errata ----
+        if (state.adminTab === 'errata') {
+            const ef = state.adminErrataFilter;
+            const list = state.adminErrata.filter(item => ef === 'all' || item.status === ef);
+            const cntOpen = state.adminErrata.filter(e => e.status === 'open').length;
+            const cntRes = state.adminErrata.filter(e => e.status === 'resolved').length;
+
+            body.innerHTML = `
+                <div class="admin-filter-row">
+                    <div class="filter-pills" id="admin-errata-filters">
+                        <button type="button" class="pill-btn ${ef === 'open' ? 'active' : ''}" data-ef="open">${esc(global.t('adminFilterOpen'))} (${cntOpen})</button>
+                        <button type="button" class="pill-btn ${ef === 'resolved' ? 'active' : ''}" data-ef="resolved">${esc(global.t('adminFilterResolved'))} (${cntRes})</button>
+                        <button type="button" class="pill-btn ${ef === 'all' ? 'active' : ''}" data-ef="all">${esc(global.t('adminFilterAll'))} (${state.adminErrata.length})</button>
+                    </div>
+                </div>
+                <div class="admin-list">
+                    ${!list.length ? `<div class="draft-frame empty-sketch"><p>${esc(global.t('adminNoErrata'))}</p></div>` : list.map(item => `
+                        <article class="sketch-card admin-card" data-eid="${esc(item.id)}" data-note-id="${esc(item.noteId)}">
+                            <div class="admin-card-head">
+                                <div>
+                                    <div class="admin-card-title">${esc(item.noteTitle)}</div>
+                                    <div class="mono" style="font-size:0.78rem;color:var(--ink-muted);margin-top:0.2rem;">
+                                        ${esc(item.reporterName)} · ${esc(formatDateTime(item.createdAt))}${item.locationHint ? ' · ' + esc(item.locationHint) : ''}
+                                    </div>
+                                </div>
+                                <span class="status-pill ${esc(item.status)}">${esc(item.status === 'open' ? global.t('adminStatusOpen') : global.t('adminStatusResolved'))}</span>
+                            </div>
+                            <div class="admin-errata-body">${esc(item.content)}</div>
+                            <div class="admin-card-actions">
+                                ${state.notes.some(n => n.id === item.noteId) ? `
+                                    <button type="button" class="btn-sketch subtle sm" data-eact="open-note">${esc(global.t('adminJumpNote'))}</button>
+                                ` : ''}
+                                <button type="button" class="btn-sketch ${item.status === 'open' ? 'primary' : 'subtle'} sm" data-eact="toggle">
+                                    ${esc(item.status === 'open' ? global.t('adminMarkResolved') : global.t('adminReopenErrata'))}
+                                </button>
+                                <button type="button" class="btn-sketch subtle danger sm" data-eact="delete">${esc(global.t('deleteBtn'))}</button>
+                            </div>
+                        </article>
+                    `).join('')}
+                </div>
+            `;
+
+            body.querySelectorAll('#admin-errata-filters button').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    state.adminErrataFilter = btn.dataset.ef;
+                    renderAdminConsole();
+                });
+            });
+
+            body.querySelectorAll('.admin-card[data-eid]').forEach(card => {
+                const eid = card.dataset.eid;
+                const noteId = card.dataset.noteId;
+                const item = state.adminErrata.find(x => x.id === eid);
+                card.querySelectorAll('[data-eact]').forEach(btn => {
+                    btn.addEventListener('click', async () => {
+                        const act = btn.dataset.eact;
+                        if (act === 'open-note') {
+                            openNoteById(noteId);
+                            return;
+                        }
+                        try {
+                            if (act === 'toggle') {
+                                const next = item.status === 'open' ? 'resolved' : 'open';
+                                await API.adminSetErrataStatus(eid, next);
+                                showToast(global.t('toastSaved'));
+                                await loadAdminData();
+                            } else if (act === 'delete') {
+                                await API.adminDeleteErrata(eid);
+                                showToast(global.t('toastDeleted'));
+                                await loadAdminData();
+                            }
+                        } catch (err) {
+                            showToast(err.message);
+                        }
+                    });
+                });
+            });
+            return;
+        }
+
+        // ---- Tab 3: Gmail Mail Logs ----
+        if (state.adminTab === 'mail') {
+            const bannerClass = state.adminMailConfigured ? 'admin-banner ready' : 'admin-banner';
+            const bannerText = state.adminMailConfigured ? global.t('adminMailBannerReady') : global.t('adminMailBannerPreview');
+
+            body.innerHTML = `
+                <div class="${bannerClass}">${SK.ICONS.mail}<div>${esc(bannerText)}</div></div>
+                <div class="admin-list">
+                    ${!state.adminMailLogs.length ? `<div class="draft-frame empty-sketch"><p>${esc(global.t('adminNoMailLogs'))}</p></div>` : state.adminMailLogs.map(log => `
+                        <article class="sketch-card admin-card">
+                            <div class="admin-card-head">
+                                <div>
+                                    <div class="admin-card-title">${esc(log.subject)}</div>
+                                    <div class="mono" style="font-size:0.78rem;color:var(--ink-muted);margin-top:0.2rem;">
+                                        To: ${esc(log.toEmail)} · ${esc(formatDateTime(log.createdAt))}
+                                    </div>
+                                </div>
+                                ${mailBadgeHtml(log.status)}
+                            </div>
+                            ${log.detail ? `<div style="font-size:0.84rem;color:var(--ink-secondary);">${esc(log.detail)}</div>` : ''}
+                            <pre class="mail-log-preview">${esc(log.bodyText)}</pre>
+                        </article>
+                    `).join('')}
+                </div>
+            `;
+            return;
+        }
+
+        // ---- Tab 4: Security (Change Admin Password) ----
+        if (state.adminTab === 'security') {
+            body.innerHTML = `
+                <div class="draft-frame admin-security-card">
+                    <h3 style="font-family:var(--font-serif);font-size:1.22rem;margin-bottom:0.35rem;">${esc(global.t('adminPwdTitle'))}</h3>
+                    <p style="font-size:0.88rem;color:var(--ink-secondary);margin-bottom:1.1rem;">${esc(global.t('adminPwdDesc'))}</p>
+                    <form id="admin-pwd-form" class="form-grid">
+                        <div>
+                            <label class="label-sketch" for="admin-pwd-cur">${esc(global.t('adminPwdCurrent'))}</label>
+                            <input type="password" class="input-sketch" id="admin-pwd-cur" autocomplete="current-password" required>
+                        </div>
+                        <div>
+                            <label class="label-sketch" for="admin-pwd-new">${esc(global.t('adminPwdNew'))}</label>
+                            <input type="password" class="input-sketch" id="admin-pwd-new" autocomplete="new-password" minlength="8" required>
+                        </div>
+                        <div>
+                            <label class="label-sketch" for="admin-pwd-confirm">${esc(global.t('adminPwdConfirm'))}</label>
+                            <input type="password" class="input-sketch" id="admin-pwd-confirm" autocomplete="new-password" minlength="8" required>
+                        </div>
+                        <div style="display:flex;justify-content:flex-end;margin-top:0.3rem;">
+                            <button type="submit" class="btn-sketch primary">${esc(global.t('adminPwdSaveBtn'))}</button>
+                        </div>
+                    </form>
+                </div>
+            `;
+
+            document.getElementById('admin-pwd-form').addEventListener('submit', async (e) => {
+                e.preventDefault();
+                const currentPassword = document.getElementById('admin-pwd-cur').value;
+                const newPassword = document.getElementById('admin-pwd-new').value;
+                const confirmPassword = document.getElementById('admin-pwd-confirm').value;
+                if (newPassword !== confirmPassword) {
+                    showToast(global.t('authPasswordMismatch'));
+                    return;
+                }
+                try {
+                    await API.adminChangePassword({ currentPassword, newPassword });
+                    e.target.reset();
+                    showToast(global.t('adminPwdUpdatedToast'));
+                } catch (err) {
+                    showToast(err.message);
+                }
+            });
+        }
+    }
+
+    // ======================================================================
+    // Admin Backup & Restore
     // ======================================================================
     async function exportBackupFile() {
-        const json = await DB.exportBackup();
-        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `mingboat-backup-${new Date().toISOString().slice(0, 10)}.json`;
-        a.click();
-        URL.revokeObjectURL(url);
-        showToast(global.t('toastExported'));
+        if (!isAdmin()) return;
+        try {
+            const data = await API.adminExportBackup();
+            const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `mingboat-backup-${new Date().toISOString().slice(0, 10)}.json`;
+            a.click();
+            URL.revokeObjectURL(url);
+            showToast(global.t('toastExported'));
+        } catch (err) {
+            showToast(err.message);
+        }
     }
 
     async function handleImportBackupFile(file) {
-        if (!file) return;
+        if (!isAdmin() || !file) return;
         try {
             const text = await file.text();
-            await DB.importBackup(text);
+            const parsed = JSON.parse(text);
+            await API.adminRestoreBackup(parsed);
             await reloadData();
             closeModal('backup-modal');
             showToast(global.t('toastImported'));
@@ -1422,21 +2362,31 @@
     }
 
     async function resetDemoData() {
+        if (!isAdmin()) return;
         if (!confirm(global.t('confirmResetDemo'))) return;
-        await DB.resetToDefaults();
-        await reloadData();
-        closeModal('backup-modal');
-        showToast(global.t('toastSaved'));
+        try {
+            await API.adminResetDemo();
+            await reloadData();
+            closeModal('backup-modal');
+            showToast(global.t('toastSaved'));
+        } catch (err) {
+            showToast(err.message);
+        }
     }
 
     // ======================================================================
     // Initialization & Event Wiring
     // ======================================================================
     async function reloadData() {
-        state.profile = await DB.getProfile();
-        state.notes = await DB.getNotes();
-        state.thoughts = await DB.getThoughts();
-        state.life = await DB.getLifeItems();
+        const data = await API.bootstrap();
+        state.user = data.user || null;
+        state.adminSummary = data.adminSummary || null;
+        state.profile = data.profile;
+        state.notes = data.notes || [];
+        state.thoughts = data.thoughts || [];
+        state.life = data.life || [];
+        state.comments = data.comments || [];
+        updateRoleVisibility();
         renderAll();
     }
 
@@ -1502,12 +2452,18 @@
     function injectStaticSvgs() {
         document.getElementById('brand-icon').innerHTML = SK.ICONS.skiffBrand;
         document.getElementById('footer-skiff-icon').innerHTML = SK.ICONS.skiffBrand;
+        document.getElementById('auth-gate-skiff').innerHTML = SK.ICONS.skiffBrand;
         document.getElementById('palette-btn-icon').innerHTML = SK.ICONS.palette;
         document.getElementById('backup-btn').innerHTML = SK.ICONS.archive;
+        document.getElementById('logout-btn').innerHTML = SK.ICONS.logout;
         document.getElementById('nav-mobile-toggle').innerHTML = SK.ICONS.menu;
         document.getElementById('reader-sidebar-toggle').innerHTML = SK.ICONS.sidebar;
         document.getElementById('reader-prev-icon').innerHTML = SK.ICONS.chevronLeft;
         document.getElementById('reader-next-icon').innerHTML = SK.ICONS.chevronRight;
+        document.getElementById('pdf-prev-icon').innerHTML = SK.ICONS.chevronLeft;
+        document.getElementById('pdf-next-icon').innerHTML = SK.ICONS.chevronRight;
+        document.getElementById('pdf-zoom-out').innerHTML = SK.ICONS.zoomOut;
+        document.getElementById('pdf-zoom-in').innerHTML = SK.ICONS.zoomIn;
 
         document.querySelectorAll('.nav-link').forEach(btn => {
             btn.insertAdjacentHTML('beforeend', SK.ICONS.navUnderline);
@@ -1517,6 +2473,7 @@
         document.getElementById('vignette-notes').innerHTML = SK.ILLUSTRATIONS.vignetteNotes;
         document.getElementById('vignette-thoughts').innerHTML = SK.ILLUSTRATIONS.vignetteThoughts;
         document.getElementById('vignette-life').innerHTML = SK.ILLUSTRATIONS.vignetteLife;
+        document.getElementById('vignette-admin').innerHTML = SK.ILLUSTRATIONS.vignetteAdmin;
 
         document.querySelectorAll('.js-pencil-rule').forEach(el => {
             el.innerHTML = SK.ICONS.pencilRule;
@@ -1533,6 +2490,11 @@
         document.querySelectorAll('.js-icon-image').forEach(el => { el.innerHTML = SK.ICONS.image; });
         document.querySelectorAll('.js-icon-close').forEach(el => { el.innerHTML = SK.ICONS.close; });
         document.querySelectorAll('.js-icon-external').forEach(el => { el.innerHTML = SK.ICONS.external; });
+        document.querySelectorAll('.js-icon-user').forEach(el => { el.innerHTML = SK.ICONS.user; });
+        document.querySelectorAll('.js-icon-lock').forEach(el => { el.innerHTML = SK.ICONS.lock; });
+        document.querySelectorAll('.js-icon-errata').forEach(el => { el.innerHTML = SK.ICONS.errata; });
+        document.querySelectorAll('.js-icon-check').forEach(el => { el.innerHTML = SK.ICONS.check; });
+        document.querySelectorAll('.js-icon-refresh').forEach(el => { el.innerHTML = SK.ICONS.refresh; });
     }
 
     function wireEvents() {
@@ -1548,7 +2510,36 @@
         document.getElementById('lang-toggle').addEventListener('click', () => {
             applyLanguage(global.getLang() === 'zh' ? 'en' : 'zh');
         });
-        document.getElementById('backup-btn').addEventListener('click', () => openModal('backup-modal'));
+        document.getElementById('backup-btn').addEventListener('click', () => {
+            if (isAdmin()) openModal('backup-modal');
+        });
+
+        // Auth Pill & Entry Gate Modal
+        document.getElementById('auth-status-btn').addEventListener('click', () => {
+            if (isAdmin()) {
+                navigateTo('admin');
+            } else if (!isLoggedIn()) {
+                openAuthModal('login');
+            }
+        });
+        document.getElementById('logout-btn').addEventListener('click', handleLogout);
+
+        document.querySelectorAll('#auth-tabs .auth-tab').forEach(btn => {
+            btn.addEventListener('click', () => {
+                setAuthTab(btn.dataset.authTab);
+                setAuthAlert('');
+            });
+        });
+        document.getElementById('login-form').addEventListener('submit', handleLoginSubmit);
+        document.getElementById('register-form').addEventListener('submit', handleRegisterSubmit);
+        document.getElementById('enter-guest-btn').addEventListener('click', () => {
+            sessionStorage.setItem('mb_guest_entered', '1');
+            closeModal('auth-modal');
+        });
+        document.getElementById('login-switch-guest-btn').addEventListener('click', () => {
+            sessionStorage.setItem('mb_guest_entered', '1');
+            closeModal('auth-modal');
+        });
 
         // Palette Studio Popover
         const palBtn = document.getElementById('palette-btn');
@@ -1600,7 +2591,7 @@
             updateAvatarPreview();
         });
 
-        // Notes
+        // Notes & Errata
         document.querySelectorAll('#notes-fmt-toggle button').forEach(btn => {
             btn.addEventListener('click', () => {
                 state.notesFilter.format = btn.dataset.fmt;
@@ -1615,6 +2606,7 @@
         document.getElementById('open-write-md-btn').addEventListener('click', () => openNoteModal({ mode: 'write' }));
         document.getElementById('note-cat-select').addEventListener('change', toggleCustomCatInput);
         document.getElementById('note-form').addEventListener('submit', saveNoteForm);
+        document.getElementById('errata-form').addEventListener('submit', submitErrataForm);
 
         const noteDz = document.getElementById('note-dropzone');
         const noteFi = document.getElementById('note-file-input');
@@ -1630,7 +2622,7 @@
             if (noteFi.files[0]) handleSelectedNoteFile(noteFi.files[0]);
         });
 
-        // Unified Reader & Sidebar
+        // Unified Reader & PDF.js Canvas Toolbar
         document.getElementById('reader-close-btn').addEventListener('click', closeReaders);
         document.getElementById('reader-sidebar-toggle').addEventListener('click', () => {
             setReaderSidebarOpen(!state.readerSidebarOpen);
@@ -1647,13 +2639,45 @@
         document.getElementById('reader-edit-btn').addEventListener('click', () => {
             const n = state.activeReaderNote;
             closeReaders();
-            if (n) openNoteModal({ editId: n.id });
+            if (n && isAdmin()) openNoteModal({ editId: n.id });
         });
         document.getElementById('reader-download-btn').addEventListener('click', () => {
             if (state.activeReaderNote) downloadNoteById(state.activeReaderNote.id);
         });
+        document.getElementById('reader-login-download-btn').addEventListener('click', () => {
+            openAuthModal('login', global.t('authLoginToDownloadTip'));
+        });
         document.getElementById('reader-newtab-btn').addEventListener('click', () => {
-            if (state.activePdfBlobUrl) window.open(state.activePdfBlobUrl, '_blank', 'noopener');
+            if (isLoggedIn() && state.activeReaderNote && state.activeReaderNote.type === 'pdf') {
+                window.open(API.getNotePdfViewUrl(state.activeReaderNote.id), '_blank', 'noopener');
+            }
+        });
+        document.getElementById('reader-errata-btn').addEventListener('click', () => {
+            const noteId = state.activeReaderNote ? state.activeReaderNote.id : null;
+            closeReaders();
+            navigateTo('notes');
+            renderErrataFormOptions(noteId);
+            setTimeout(() => {
+                const sec = document.getElementById('notes-errata-section');
+                if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                const ta = document.getElementById('errata-content-input');
+                if (ta) ta.focus();
+            }, 120);
+        });
+
+        // PDF Canvas Controls & Guest Right-Click Protection
+        document.getElementById('pdf-prev-btn').addEventListener('click', () => scrollToPdfPage(state.pdfCurrentPage - 1));
+        document.getElementById('pdf-next-btn').addEventListener('click', () => scrollToPdfPage(state.pdfCurrentPage + 1));
+        document.getElementById('pdf-zoom-out').addEventListener('click', () => {
+            state.pdfZoom = Math.max(0.6, Number((state.pdfZoom - 0.2).toFixed(2)));
+            renderPdfPages();
+        });
+        document.getElementById('pdf-zoom-in').addEventListener('click', () => {
+            state.pdfZoom = Math.min(2.4, Number((state.pdfZoom + 0.2).toFixed(2)));
+            renderPdfPages();
+        });
+        document.getElementById('pdf-canvas-scroll').addEventListener('contextmenu', (e) => {
+            if (!isLoggedIn()) e.preventDefault();
         });
 
         // Thoughts
@@ -1702,6 +2726,15 @@
             updateLifePhotoPreview();
         });
 
+        // Admin Tabs & Refresh
+        document.querySelectorAll('#admin-tab-pills button[data-admin-tab]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                state.adminTab = btn.dataset.adminTab;
+                renderAdminConsole();
+            });
+        });
+        document.getElementById('admin-refresh-btn').addEventListener('click', loadAdminData);
+
         // Backup
         document.getElementById('export-backup-btn').addEventListener('click', exportBackupFile);
         document.getElementById('import-backup-btn').addEventListener('click', () => document.getElementById('import-backup-file').click());
@@ -1734,19 +2767,38 @@
         applyThemeAndPalette(savedTheme, getSavedPalette(savedTheme));
         injectStaticSvgs();
         wireEvents();
-        await DB.initAndSeed();
-        await reloadData();
+
+        try {
+            await reloadData();
+        } catch (err) {
+            console.error('Bootstrap API error:', err);
+            // Graceful fallback to read-only local defaults if backend is unreachable
+            state.profile = JSON.parse(JSON.stringify(global.MB_DEFAULTS.profile));
+            state.notes = JSON.parse(JSON.stringify(global.MB_DEFAULTS.notes));
+            state.thoughts = JSON.parse(JSON.stringify(global.MB_DEFAULTS.thoughts));
+            state.life = JSON.parse(JSON.stringify(global.MB_DEFAULTS.life));
+            state.comments = [];
+            renderAll();
+            showToast('Backend offline — displaying local preview');
+        }
+
         applyLanguage(localStorage.getItem('mb_lang') || 'zh');
 
         const initialHash = global.location.hash.replace('#', '');
         navigateTo(initialHash || 'profile', false);
+
+        // Prompt unauthenticated first-time visitors to choose Login / Register / Guest
+        if (!isLoggedIn() && sessionStorage.getItem('mb_guest_entered') !== '1') {
+            openAuthModal('login');
+        }
     }
 
     global.MBApp = {
         navigateTo,
         openExpModal,
         deleteExperience,
-        openNoteById
+        openNoteById,
+        openAuthModal
     };
 
     document.addEventListener('DOMContentLoaded', bootstrap);

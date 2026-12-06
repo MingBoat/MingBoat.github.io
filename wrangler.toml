@@ -1,0 +1,28 @@
+name = "mingboat-sketchbook"
+main = "worker/index.js"
+compatibility_date = "2026-04-01"
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[vars]
+ADMIN_USERNAME = "MingBoat"
+ADMIN_EMAIL = "mingzhou596903906@gmail.com"
+SITE_NAME = "冥舟 | MingBoat Sketchbook"
+SITE_URL = "https://mingboat-sketchbook.mingzhou596903906.workers.dev"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mingboat-db"
+database_id = "20314ede-be7e-42d9-9ad3-acf253c5c401"
+migrations_dir = "migrations"
