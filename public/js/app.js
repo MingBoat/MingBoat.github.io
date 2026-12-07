@@ -448,7 +448,7 @@
         const btn = document.getElementById('register-submit-btn');
         btn.disabled = true;
         try {
-            await API.register({ username, email, password, realName });
+            await API.register({ username, email, password, realName, lang: global.getLang() });
             document.getElementById('register-form').reset();
             setAuthAlert(global.t('authRegisterPendingMsg'), 'success');
         } catch (err) {
@@ -2081,6 +2081,7 @@
                                         <div class="admin-card-title">@${esc(u.username)}</div>
                                     </div>
                                     <div class="admin-badges">
+                                        <span class="status-pill">${u.preferredLang === 'en' ? 'EN' : '中文'}</span>
                                         <span class="status-pill ${esc(u.status)}">${esc(statusLabel)}</span>
                                         ${mailBadgeHtml(u.welcomeMailStatus)}
                                     </div>

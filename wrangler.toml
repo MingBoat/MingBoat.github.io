@@ -1,6 +1,12 @@
 name = "mingboat-sketchbook"
 main = "worker/index.js"
 compatibility_date = "2026-04-01"
+workers_dev = true
+
+routes = [
+  { pattern = "mingboat.com", custom_domain = true },
+  { pattern = "www.mingboat.com", custom_domain = true }
+]
 
 [observability]
 enabled = true
@@ -19,7 +25,7 @@ run_worker_first = ["/api/*"]
 ADMIN_USERNAME = "MingBoat"
 ADMIN_EMAIL = "mingzhou596903906@gmail.com"
 SITE_NAME = "冥舟 | MingBoat Sketchbook"
-SITE_URL = "https://mingboat-sketchbook.mingzhou596903906.workers.dev"
+SITE_URL = "https://mingboat.com"
 
 [[d1_databases]]
 binding = "DB"

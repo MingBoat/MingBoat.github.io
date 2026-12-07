@@ -269,6 +269,7 @@ async function handleApi(request, env) {
         const email = String(body.email || '').trim().toLowerCase();
         const password = String(body.password || '');
         const realName = String(body.realName || '').trim();
+        const preferredLang = body.lang === 'en' ? 'en' : 'zh';
 
         if (username.length < 2 || username.length > 32 || /\s/.test(username)) {
             return jsonResponse({ error: '用户名需为 2-32 个字符且不能包含空格', code: 'INVALID_USERNAME' }, 400, cors);
@@ -302,10 +303,10 @@ async function handleApi(request, env) {
 
         await env.DB.prepare(
             `INSERT INTO users
-             (id, username, username_lower, email, password_hash, real_name, role, status, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'user', 'pending', ?)`
+             (id, username, username_lower, email, password_hash, real_name, role, status, preferred_lang, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'user', 'pending', ?, ?)`
         )
-            .bind(userId, username, username.toLowerCase(), email, passwordHash, realName, now)
+            .bind(userId, username, username.toLowerCase(), email, passwordHash, realName, preferredLang, now)
             .run();
 
         return jsonResponse({
@@ -917,7 +918,7 @@ async function handleApi(request, env) {
 
         if (path === '/api/admin/users' && method === 'GET') {
             const res = await env.DB.prepare(
-                `SELECT id, username, email, real_name, role, status, created_at, reviewed_at, review_note, welcome_mail_status
+                `SELECT id, username, email, real_name, role, status, preferred_lang, created_at, reviewed_at, review_note, welcome_mail_status
                  FROM users
                  ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, created_at DESC`
             ).all();
@@ -929,6 +930,7 @@ async function handleApi(request, env) {
                     realName: r.real_name,
                     role: r.role,
                     status: r.status,
+                    preferredLang: r.preferred_lang || 'zh',
                     createdAt: r.created_at,
                     reviewedAt: r.reviewed_at || '',
                     reviewNote: r.review_note || '',
