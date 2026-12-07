@@ -1,5 +1,7 @@
 # 冥舟 · MingBoat Sketchbook (0.1beta)
 
+线上正式地址：**https://mingboat.com**
+
 一个简约彩铅手绘风（Graphite & Colored-Pencil Sketchbook）的全栈个人主页，基于 **Cloudflare Workers + D1 数据库 + Google Apps Script Gmail 发信** 构建，支持私密仓库部署与自定义域名托管。
 
 ## 主要功能
